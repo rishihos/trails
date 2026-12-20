@@ -37,3 +37,7 @@ The optional trial key/host pair is not used for publisher registration, site ow
 - The built-in subscription and payout flows are simulations only. No real payment collection or bank transfers are implemented.
 - This is a staging/trial build, not production-ready protection against every crawler or cached/alternate content route. Test on a staging website and keep strict blocking disabled until delivery, cache behavior, and recovery are validated.
 - Use HTTPS. Never commit database files, `.env` files, API keys, or passwords.
+
+
+## Automated validation
+The repository workflow compiles the Python modules, runs the regression tests, and packages the source ZIP on branch pushes and pull requests.
