@@ -227,8 +227,10 @@ class Page(BaseModel):
 def issue(c,uid,p):
     s=c.execute('SELECT * FROM sites WHERE id=? AND verified=1 AND owner IN (SELECT id FROM users WHERE active=1)',(p.site,)).fetchone()
     require(s,'Unverified site')
-    pack=c.execute("""SELECT * FROM packs p WHERE buyer=? AND until>? AND qty >
-        (SELECT count(*) FROM events WHERE pack=p.id AND state IN ('held','issued','paid')) ORDER BY until LIMIT 1""",(uid,now())).fetchone()
+    pack_sql="""SELECT * FROM packs p WHERE buyer=? AND until>? AND qty >
+        (SELECT count(*) FROM events WHERE pack=p.id AND state IN ('held','issued','paid')) ORDER BY until LIMIT 1"""
+    if USE_POSTGRES: pack_sql += " FOR UPDATE"
+    pack=c.execute(pack_sql,(uid,now())).fetchone()
     require(pack,'Add test credits first',402)
     n=c.execute('SELECT count(*) FROM events WHERE buyer=? AND ts>?',(uid,now()-60)).fetchone()[0]
     require(n<60,'Sandbox request limit reached',429)
@@ -308,6 +310,9 @@ def balance(c,uid):
 def payout(r:Request):
     with tx() as c:
         uid=user(c,r,'publisher')
+        # Serialize payout requests for this publisher so concurrent
+        # requests cannot withdraw the same available balance twice.
+        if USE_POSTGRES: c.execute('SELECT id FROM users WHERE id=? FOR UPDATE',(uid,)).fetchone()
         amount=balance(c,uid)
         require(amount>0,'No available balance',409)
         c.execute('INSERT INTO payouts VALUES(?,?,?,?)',(key(),uid,amount,now()))
