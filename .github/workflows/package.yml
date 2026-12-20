@@ -1,5 +1,7 @@
 name: Validate and package CrawlPay
 on:
+  pull_request:
+    branches: [main]
   push:
     branches:
       - upgrade/multi-publisher-postgres
@@ -7,16 +9,18 @@ on:
 permissions:
   contents: read
 jobs:
-  package:
+  test-and-package:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt -r test-requirements.txt
       - name: Compile Python modules
-        run: python -m py_compile app.py verify.py
+        run: python -m py_compile app.py verify.py tests/test_app.py
+      - name: Run application tests
+        run: pytest -q
       - name: Create source ZIP
         run: |
           zip -r CrawlPay-multi-publisher-postgres.zip app.py verify.py ui.js index.html requirements.txt README.md
