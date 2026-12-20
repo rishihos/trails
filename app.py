@@ -28,6 +28,52 @@ def digest(x): return hashlib.sha256(x.encode()).hexdigest()
 def require(condition,message='Access denied',code=403):
     if not condition: raise HTTPException(code,message)
 
+# PostgreSQL adapter; the same SQL parameter style works with SQLite and PostgreSQL.
+class HybridRow(dict):
+    def __getitem__(self,k): return list(self.values())[k] if isinstance(k,int) else super().__getitem__(k)
+class PgCursor:
+    def __init__(self,c): self.c=c
+    def fetchone(self):
+        r=self.c.fetchone()
+        return HybridRow(r) if r is not None else None
+    def fetchall(self): return [HybridRow(r) for r in self.c.fetchall()]
+    @property
+    def rowcount(self): return self.c.rowcount
+class PgConnection:
+    def __init__(self,c): self.c=c
+    def execute(self,sql,params=()):
+        try: return PgCursor(self.c.execute(sql.replace('?','%s'),params))
+        except Exception as e:
+            try:
+                import psycopg
+                if isinstance(e,psycopg.errors.UniqueViolation): raise sqlite3.IntegrityError(str(e)) from e
+            except ImportError: pass
+            raise
+    def commit(self): self.c.commit()
+    def rollback(self): self.c.rollback()
+    def close(self): self.c.close()
+def connect_db():
+    if USE_POSTGRES:
+        import psycopg
+        from psycopg.rows import dict_row
+        return PgConnection(psycopg.connect(DATABASE_URL,row_factory=dict_row,connect_timeout=10))
+    c=sqlite3.connect(DB,timeout=10); c.row_factory=sqlite3.Row; return c
+PG_SCHEMA=""" 
+CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,name TEXT UNIQUE,salt TEXT,pw TEXT,role TEXT NOT NULL,display TEXT,email TEXT DEFAULT '',active INTEGER DEFAULT 1);
+CREATE UNIQUE INDEX IF NOT EXISTS only_owner ON users(role) WHERE role='management';
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,uid BIGINT,until BIGINT);
+CREATE TABLE IF NOT EXISTS sites(id BIGSERIAL PRIMARY KEY,owner BIGINT,domain TEXT,challenge TEXT,verified INTEGER,secret TEXT UNIQUE,UNIQUE(owner,domain));
+CREATE UNIQUE INDEX IF NOT EXISTS domain_owner ON sites(domain) WHERE verified=1;
+CREATE TABLE IF NOT EXISTS packs(id TEXT PRIMARY KEY,buyer BIGINT,qty BIGINT,until BIGINT);
+CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,ticket TEXT UNIQUE,buyer BIGINT,site BIGINT,path TEXT,pack TEXT,ts BIGINT,until BIGINT,state TEXT,flag INTEGER);
+CREATE INDEX IF NOT EXISTS by_pack ON events(pack,state);
+CREATE INDEX IF NOT EXISTS by_buyer ON events(buyer,ts);
+CREATE TABLE IF NOT EXISTS ledger(event TEXT PRIMARY KEY,owner BIGINT,gross BIGINT,publisher BIGINT,platform BIGINT,reserve BIGINT,CHECK(gross=publisher+platform+reserve));
+CREATE TABLE IF NOT EXISTS checks(site BIGINT PRIMARY KEY,method TEXT,verified_at BIGINT);
+CREATE TABLE IF NOT EXISTS signals(site BIGINT,day BIGINT,kind TEXT,total BIGINT,last BIGINT,PRIMARY KEY(site,day,kind));
+CREATE TABLE IF NOT EXISTS connections(site BIGINT PRIMARY KEY,ts BIGINT,enabled INTEGER);
+CREATE TABLE IF NOT EXISTS payouts(id TEXT PRIMARY KEY,owner BIGINT,amount BIGINT,ts BIGINT);
+"""
 @contextmanager
 def tx():
     c=connect_db()
@@ -217,7 +263,7 @@ def signal(r:Request,p:Signal):
         day=now()//86400
         c.execute('DELETE FROM signals WHERE day<?',(day-29,))
         c.execute('INSERT INTO signals VALUES(?,?,?,1,?) ON CONFLICT(site,day,kind) DO UPDATE SET total=total+1,last=excluded.last',(sid,day,p.kind,now()))
-        c.execute('INSERT OR REPLACE INTO connections VALUES(?,?,?)',(sid,now(),p.enabled))
+        c.execute('INSERT INTO connections VALUES(?,?,?) ON CONFLICT(site) DO UPDATE SET ts=excluded.ts,enabled=excluded.enabled',(sid,now(),p.enabled))
         return {'ok':True}
 class Claim(BaseModel):
     ticket:str=Field(max_length=100)
