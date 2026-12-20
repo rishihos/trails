@@ -271,8 +271,11 @@ class Claim(BaseModel):
 def reserve(c,site,ticket,path):
     row=c.execute("SELECT * FROM events WHERE ticket=? AND site=? AND path=? AND state='issued' AND buyer IN (SELECT id FROM users WHERE active=1) AND until>?",(digest(ticket),site['id'],digest(path),now())).fetchone()
     require(row,'Ticket unavailable')
-    c.execute("UPDATE events SET state='held',until=? WHERE id=?",(now()+300,row['id']))
-    return row['id']
+    # Atomic compare-and-set prevents two concurrent PostgreSQL requests
+    # from claiming the same one-use ticket.
+    claimed=c.execute("UPDATE events SET state='held',until=? WHERE id=? AND state='issued' AND until>? RETURNING id",(now()+300,row['id'],now())).fetchone()
+    require(claimed,'Ticket already claimed or expired',409)
+    return claimed['id']
 @app.post('/gateway/claim')
 def claim(r:Request,p:Claim):
     with tx() as c: return {'id':reserve(c,gateway(c,r),p.ticket,p.path)}
