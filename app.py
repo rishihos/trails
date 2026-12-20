@@ -9,16 +9,19 @@ from pydantic import BaseModel, Field
 from typing import Literal
 
 ROOT=Path(__file__).resolve().parent
+DATABASE_URL=os.getenv('DATABASE_URL','').strip()
 DB=os.getenv('CRAWLPAY_PORTAL_DB',str(ROOT/'portals.db'))
+USE_POSTGRES=bool(DATABASE_URL)
+if DATABASE_URL.startswith('postgres://'): DATABASE_URL='postgresql://'+DATABASE_URL[len('postgres://'):]
 app=FastAPI(docs_url=None,redoc_url=None)
 ACCESS=os.environ.get('PILOT_PASSWORD','')
 OWNER=os.environ.get('OWNER_PASSWORD','')
 TEST=os.environ.get('WP_TRIAL_KEY','')
-HOST=os.getenv('WP_TRIAL_HOST','ytricks.freepage.cc').lower().strip()
+HOST=os.getenv('WP_TRIAL_HOST','').lower().strip()
 if not (16<=len(ACCESS)<=128 and 16<=len(OWNER)<=128 and ACCESS!=OWNER and ACCESS.isascii() and OWNER.isascii()):
     raise RuntimeError('Set PILOT_PASSWORD and OWNER_PASSWORD to different ASCII strings of 16 to 128 characters')
-if TEST and (len(TEST)<24 or TEST in (ACCESS,OWNER)):
-    raise RuntimeError('Use a separate WP_TRIAL_KEY of 24+ characters')
+if TEST and (len(TEST)<24 or TEST in (ACCESS,OWNER) or not HOST):
+    raise RuntimeError('WP_TRIAL_KEY requires a separate 24+ character secret and an explicit WP_TRIAL_HOST')
 def now(): return int(time.time())
 def key(): return secrets.token_urlsafe(32)
 def digest(x): return hashlib.sha256(x.encode()).hexdigest()
@@ -27,10 +30,9 @@ def require(condition,message='Access denied',code=403):
 
 @contextmanager
 def tx():
-    c=sqlite3.connect(DB,timeout=10)
-    c.row_factory=sqlite3.Row
+    c=connect_db()
     try:
-        c.execute('BEGIN IMMEDIATE')
+        c.execute('BEGIN' if USE_POSTGRES else 'BEGIN IMMEDIATE')
         c.execute("UPDATE events SET state='expired' WHERE state IN ('issued','held') AND until<=?",(now(),))
         yield c
         c.commit()
@@ -40,8 +42,16 @@ def tx():
     finally: c.close()
 
 def init():
-    with sqlite3.connect(DB) as c:
-        c.executescript("""
+    if USE_POSTGRES:
+        c=connect_db()
+        try:
+            for statement in PG_SCHEMA.split(';'):
+                if statement.strip(): c.execute(statement)
+            c.commit()
+        finally: c.close()
+    else:
+        with sqlite3.connect(DB) as c:
+            c.executescript("""
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT UNIQUE,salt TEXT,pw TEXT,role TEXT NOT NULL,display TEXT,email TEXT DEFAULT '',active INTEGER DEFAULT 1);
         CREATE UNIQUE INDEX IF NOT EXISTS only_owner ON users(role) WHERE role='management';
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,uid INTEGER,until INTEGER);
@@ -81,7 +91,7 @@ def home(): return FileResponse(ROOT/'index.html')
 @app.get('/ui.js')
 def ui(): return FileResponse(ROOT/'ui.js')
 @app.get('/health')
-def health(): return {'mode':'sandbox','version':'0.5'}
+def health(): return {'mode':'trial','version':'0.6','database':'postgresql' if USE_POSTGRES else 'sqlite'}
 def user(c,r,role=None):
     row=c.execute('SELECT uid,role FROM sessions JOIN users ON users.id=uid WHERE active=1 AND token=? AND until>?',(digest(r.headers.get('x-session','')),now())).fetchone()
     require(row,'Sign in again',401)
@@ -101,7 +111,7 @@ def account(mode:Literal['register','login'],a:Account):
         pw=hashlib.scrypt(a.password.encode(),salt=salt.encode(),n=2**15,r=8,p=1,maxmem=67108864).hex()
         if mode=='register':
             require(not row,'Name taken',409)
-            uid=c.execute('INSERT INTO users(name,salt,pw,role,display) VALUES(?,?,?,?,?)',(name,salt,pw,a.role,name)).lastrowid
+            uid=c.execute('INSERT INTO users(name,salt,pw,role,display) VALUES(?,?,?,?,?) RETURNING id',(name,salt,pw,a.role,name)).fetchone()[0]
             if a.role=='publisher': c.execute('INSERT INTO sites(owner,domain,challenge,verified) VALUES(?,?,?,1)',(uid,f'site-{uid}.test',key()))
         else:
             require(row and row['active'] and row['role']==a.role and secrets.compare_digest(row['pw'],pw),'Invalid login',401)
@@ -153,7 +163,7 @@ def manage(r:Request,sid:int,action:Literal['verify','wordpress','file','meta','
     with tx() as c:
         try: c.execute('UPDATE sites SET verified=1 WHERE id=? AND owner=?',(sid,user(c,r,'publisher')))
         except sqlite3.IntegrityError: raise HTTPException(409,'Domain already verified')
-        c.execute('INSERT OR REPLACE INTO checks VALUES(?,?,?)',(sid,'dns' if action=='verify' else action,now()))
+        c.execute('INSERT INTO checks VALUES(?,?,?) ON CONFLICT(site) DO UPDATE SET method=excluded.method,verified_at=excluded.verified_at',(sid,'dns' if action=='verify' else action,now()))
     return {'verified':True}
 
 PLANS={'Starter':100,'Growth':1000,'Scale':10000}
@@ -193,12 +203,12 @@ class Signal(Ping):
     kind:Literal['challenge','verified','captcha_failed','blocked','invalid_ticket','human_page']
 @app.post('/gateway/check')
 def ping(r:Request,p:Ping):
-    if TEST and secrets.compare_digest(TEST.encode(),r.headers.get('x-site-key','').encode()):
+    if TEST and HOST and secrets.compare_digest(TEST.encode(),r.headers.get('x-site-key','').encode()):
         require(not p.enabled and r.headers.get('x-site-host')==HOST)
         return {'ok':True,'host':HOST,'version':'connection-only'}
     with tx() as c:
         site=gateway(c,r)
-        c.execute('INSERT OR REPLACE INTO connections VALUES(?,?,?)',(site['id'],now(),p.enabled))
+        c.execute('INSERT INTO connections VALUES(?,?,?) ON CONFLICT(site) DO UPDATE SET ts=excluded.ts,enabled=excluded.enabled',(site['id'],now(),p.enabled))
         return {'ok':True,'host':site['domain'],'version':'0.5'}
 @app.post('/gateway/signal')
 def signal(r:Request,p:Signal):
@@ -287,7 +297,7 @@ def dashboard(r:Request):
         if not pub:
             data['plans']=PLANS
             data['packs']=rows("""SELECT u.display,qty,until,qty-(SELECT count(*) FROM events WHERE pack=p.id AND state IN ('paid','held','issued')) available
-                FROM packs p JOIN users u ON u.id=p.buyer WHERE ? OR buyer=? ORDER BY p.rowid DESC""",admin,uid)
+                FROM packs p JOIN users u ON u.id=p.buyer WHERE ? OR buyer=? ORDER BY p.until DESC""",admin,uid)
             data['credits']=sum(p['available'] for p in data['packs'] if p['until']>now())
         if pub or admin:
             data['signals']=rows('SELECT domain,kind,sum(total) total,max(last) last FROM signals JOIN sites ON site=sites.id WHERE day>=? AND (? OR owner=?) GROUP BY domain,kind ORDER BY last DESC',now()//86400-29,admin,uid)
@@ -300,7 +310,7 @@ def dashboard(r:Request):
         else:
             data['sites']=rows('SELECT s.id,domain FROM sites s JOIN users u ON u.id=s.owner WHERE verified AND active ORDER BY s.id')
         data['events']=rows("""SELECT ts,state,flag,domain,u.display AS buyer FROM events e JOIN sites s ON s.id=e.site JOIN users u ON u.id=e.buyer
-            WHERE ? OR s.owner=? OR e.buyer=? ORDER BY e.rowid DESC LIMIT 100""",admin,uid,uid)
+            WHERE ? OR s.owner=? OR e.buyer=? ORDER BY e.ts DESC LIMIT 100""",admin,uid,uid)
         return data
 
 def make_owner(password):
