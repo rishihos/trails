@@ -1,0 +1,27 @@
+name: Validate and package CrawlPay
+on:
+  push:
+    branches:
+      - upgrade/multi-publisher-postgres
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Compile Python modules
+        run: python -m py_compile app.py verify.py
+      - name: Create source ZIP
+        run: |
+          zip -r CrawlPay-multi-publisher-postgres.zip app.py verify.py ui.js index.html requirements.txt README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CrawlPay-multi-publisher-postgres
+          path: CrawlPay-multi-publisher-postgres.zip
+          retention-days: 30
