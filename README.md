@@ -1,14 +1,39 @@
-# CrawlPay Render private trial
-Upload the extracted files directly to the root of a private GitHub repository. Never upload a database, .env, API keys or passwords.
-Render > New > Web Service > connect repository > Python 3 > Free. Leave Root Directory empty.
-Build command: pip install -r requirements.txt
-Start command: uvicorn app:app --host 0.0.0.0 --port $PORT --workers 1
-Health check path: /health
-Set the following in Render's Environment section before deployment. Use different randomly generated 32-character letters and numbers for each secret. Store privately.
-- PILOT_PASSWORD protects the browser with username pilot.
-- OWNER_PASSWORD creates the owner on a fresh database. Sign in at /management as owner.
-- WP_TRIAL_KEY is optional. It enables a connection-only check from the WordPress plugin for the specified hostname with strict access OFF.
-- WP_TRIAL_HOST defaults to ytricks.freepage.cc. Hostname only, no https or slash.
-Visit /health to wake the service before testing. Then open the assigned HTTPS root URL. After the browser login, register disposable publisher and company accounts separately. Try sample .test crawls.
-Use CrawlPay Shield 0.5.0 in staging only. For connection testing use the HTTPS service origin and WP_TRIAL_KEY under Settings > CrawlPay Shield > Connect the gateway. This replaces the saved key on success. Do not enable strict mode. The connection check does not validate site ownership or send reports. Remove WP_TRIAL_KEY after testing. Normal gateway operations require verified ownership and a publisher-issued key. The browser password does not apply to the four gateway POST endpoints, which use plugin credentials.
-This trial is temporary. Local SQLite files including accounts and issued keys can disappear on restarts, spin-downs or redeploys. The owner is recreated on a blank database from the environment. Simulated INR only, no production deployment or real user information. Keep both login credentials private and delete the service after testing. Close the private browser window to clear browser authentication.
+# CrawlPay multi-publisher trial (v0.6)
+
+CrawlPay supports multiple publisher accounts and multiple websites per publisher. A website is stored in the database with its own ownership challenge and its own hashed plugin credential. **Do not create Render environment variables for individual publisher domains.**
+
+## Render deployment
+
+1. Connect this repository/branch to a Render Web Service (Python 3).
+2. Build command: `pip install -r requirements.txt`
+3. Start command: `uvicorn app:app --host 0.0.0.0 --port $PORT --workers 1`
+4. Health check path: `/health`
+5. Set `PILOT_PASSWORD` and `OWNER_PASSWORD` to different random ASCII secrets (16–128 characters). The owner account is created on an empty database; sign in at `/management` as `owner`.
+6. For durable hosted data, create a managed PostgreSQL database and set `DATABASE_URL` to its **internal connection string**. The app will create its tables automatically. If `DATABASE_URL` is omitted, it uses local SQLite for disposable development only.
+
+## Publisher onboarding
+
+- Publisher registers at `/publisher`.
+- Publisher adds each hostname in the Websites tab.
+- Each site receives its own verification challenge.
+- After ownership verification, the publisher creates a site-specific plugin key. The key is shown once; store it securely in the WordPress plugin.
+- The same publisher can repeat these steps for additional websites. Other publishers can register independently. Domain ownership is unique across verified sites.
+
+## Environment variables
+
+Required:
+- `PILOT_PASSWORD`
+- `OWNER_PASSWORD`
+
+Optional, connection-test only:
+- `WP_TRIAL_KEY` (separate random secret, at least 24 characters)
+- `WP_TRIAL_HOST` (the one hostname allowed for that temporary connection-only check)
+
+The optional trial key/host pair is not used for publisher registration, site ownership verification, plugin keys, or normal gateway requests. For ordinary multi-publisher operation, leave both unset. **Do not set `WP_TRIAL_HOST` to every new publisher's website.**
+
+## Important limitations
+
+- Switching from the existing SQLite database to PostgreSQL starts with a fresh database; existing SQLite accounts, sites, credits, and ledger rows are not automatically migrated. Back up/export data before switching.
+- The built-in subscription and payout flows are simulations only. No real payment collection or bank transfers are implemented.
+- This is a staging/trial build, not production-ready protection against every crawler or cached/alternate content route. Test on a staging website and keep strict blocking disabled until delivery, cache behavior, and recovery are validated.
+- Use HTTPS. Never commit database files, `.env` files, API keys, or passwords.
